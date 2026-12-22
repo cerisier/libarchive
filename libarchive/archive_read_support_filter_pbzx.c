@@ -35,26 +35,29 @@
 #include <string.h>
 #endif
 
+#if HAVE_LZMA_H && HAVE_LIBLZMA
+#include <lzma.h>
+#endif
+
 #include "archive.h"
 #include "archive_endian.h"
 #include "archive_private.h"
 #include "archive_read_private.h"
 
-#define PBZX_MAGIC_PREFIX "pbz"
-#define PBZX_MAGIC_PREFIX_LEN 3
+#define PBZX_MAGIC "pbzx"
 #define PBZX_MAGIC_LEN 4
+#define PBZX_MAX_BLOCK (16U * 1024U * 1024U)
+/* Allow for XZ framing overhead, including small incompressible chunks. */
+#define PBZX_STORED_OVERHEAD (1024U * 1024U)
+#define PBZX_DECODER_LIMIT (128U * 1024U * 1024U)
 
 struct pbzx {
 	uint64_t	block_size;
-	uint64_t	remaining;
-	uint64_t	uncompressed_size;
-	uint64_t	compressed_size;
-	enum {
-		ST_SIGNATURE,
-		ST_BLOCK_HEADER,
-		ST_BLOCK_DATA,
-		ST_DONE
-	}	state;
+	unsigned char	*stored;
+	unsigned char	*decoded;
+	int		started;
+	int		have_chunk;
+	int		legacy_final;
 };
 
 static int	pbzx_bidder_bid(struct archive_read_filter_bidder *,
@@ -67,7 +70,6 @@ static int	pbzx_filter_close(struct archive_read_filter *);
 
 static int	pbzx_read_bytes(struct archive_read_filter *,
 		    unsigned char *, size_t);
-static int	pbzx_read_u64_be(struct archive_read_filter *, uint64_t *);
 
 static const struct archive_read_filter_bidder_vtable
 pbzx_bidder_vtable = {
@@ -80,8 +82,16 @@ archive_read_support_filter_pbzx(struct archive *_a)
 {
 	struct archive_read *a = (struct archive_read *)_a;
 
-	return __archive_read_register_bidder(a, NULL,
-	    &pbzx_bidder_vtable);
+	if (__archive_read_register_bidder(a, NULL,
+	    &pbzx_bidder_vtable) != ARCHIVE_OK)
+		return (ARCHIVE_FATAL);
+#if HAVE_LZMA_H && HAVE_LIBLZMA
+	return (ARCHIVE_OK);
+#else
+	archive_set_error(_a, ARCHIVE_ERRNO_MISC,
+	    "Compressed PBZX chunks require liblzma");
+	return (ARCHIVE_WARN);
+#endif
 }
 
 static int
@@ -89,19 +99,19 @@ pbzx_bidder_bid(struct archive_read_filter_bidder *b,
     struct archive_read_filter *f)
 {
 	const unsigned char *p;
-	ssize_t avail;
+	uint64_t block_size;
 
 	(void)b; /* UNUSED */
 
-	p = __archive_read_filter_ahead(f, PBZX_MAGIC_LEN, &avail);
-	if (p == NULL)
+	/* Avoid claiming tar members whose names start with "pbzx". */
+	p = __archive_read_filter_ahead(f, PBZX_MAGIC_LEN + 8, NULL);
+	if (p == NULL || memcmp(p, PBZX_MAGIC, PBZX_MAGIC_LEN) != 0)
 		return (0);
-	if (memcmp(p, PBZX_MAGIC_PREFIX, PBZX_MAGIC_PREFIX_LEN) != 0)
+	block_size = archive_be64dec(p + PBZX_MAGIC_LEN);
+	if (block_size == 0 || block_size > PBZX_MAX_BLOCK)
 		return (0);
-	if (p[PBZX_MAGIC_LEN - 1] != 'z' && p[PBZX_MAGIC_LEN - 1] != 'x' &&
-	    p[PBZX_MAGIC_LEN - 1] != '4' && p[PBZX_MAGIC_LEN - 1] != 'e')
-		return (0);
-	return (PBZX_MAGIC_LEN * 8);
+	/* Four magic bytes and four leading zero size bytes. */
+	return (64);
 }
 
 static const struct archive_read_filter_vtable
@@ -124,7 +134,6 @@ pbzx_bidder_init(struct archive_read_filter *f)
 		    "Can't allocate pbzx filter data");
 		return (ARCHIVE_FATAL);
 	}
-	pbzx->state = ST_SIGNATURE;
 	f->data = pbzx;
 	f->vtable = &pbzx_reader_vtable;
 
@@ -151,7 +160,8 @@ pbzx_read_bytes(struct archive_read_filter *f, unsigned char *out,
 		if ((size_t)avail > remaining)
 			avail = (ssize_t)remaining;
 		memcpy(out, b, (size_t)avail);
-		__archive_read_filter_consume(f->upstream, avail);
+		if (__archive_read_filter_consume(f->upstream, avail) != avail)
+			return (ARCHIVE_FATAL);
 		out += (size_t)avail;
 		remaining -= (size_t)avail;
 	}
@@ -159,106 +169,133 @@ pbzx_read_bytes(struct archive_read_filter *f, unsigned char *out,
 }
 
 static int
-pbzx_read_u64_be(struct archive_read_filter *f, uint64_t *v)
+pbzx_error(struct archive_read_filter *f, const char *message)
 {
-	unsigned char buf[8];
-	int r = pbzx_read_bytes(f, buf, sizeof(buf));
-	if (r != ARCHIVE_OK)
-		return (r);
-	*v = archive_be64dec(buf);
-	return (ARCHIVE_OK);
+	archive_set_error(&f->archive->archive, ARCHIVE_ERRNO_FILE_FORMAT,
+	    "%s", message);
+	return (ARCHIVE_FATAL);
 }
 
 static ssize_t
 pbzx_filter_read(struct archive_read_filter *f, const void **buff)
 {
+	static const unsigned char xz_magic[] = {
+		0xfd, '7', 'z', 'X', 'Z', 0
+	};
 	struct pbzx *pbzx = f->data;
-	const unsigned char *b;
-	ssize_t avail_in;
-	size_t n;
-	unsigned char magic[PBZX_MAGIC_LEN];
+	unsigned char header[16];
+	uint64_t declared, stored;
+	ssize_t avail;
+	int compressed;
 
 	*buff = NULL;
-
-	for (;;) {
-		switch (pbzx->state) {
-		case ST_SIGNATURE:
-			if (pbzx_read_bytes(f, magic, sizeof(magic)) != ARCHIVE_OK)
-				return (ARCHIVE_FATAL);
-			if (memcmp(magic, PBZX_MAGIC_PREFIX, PBZX_MAGIC_PREFIX_LEN) != 0 ||
-			    (magic[PBZX_MAGIC_LEN - 1] != 'z' &&
-			    magic[PBZX_MAGIC_LEN - 1] != 'x' &&
-			    magic[PBZX_MAGIC_LEN - 1] != '4' &&
-			    magic[PBZX_MAGIC_LEN - 1] != 'e')) {
-				archive_set_error(&f->archive->archive,
-				    ARCHIVE_ERRNO_FILE_FORMAT,
-				    "Invalid pbzx signature");
-				return (ARCHIVE_FATAL);
-			}
-			if (pbzx_read_u64_be(f, &pbzx->block_size) != ARCHIVE_OK)
-				return (ARCHIVE_FATAL);
-			pbzx->state = ST_BLOCK_HEADER;
-			break;
-		case ST_BLOCK_HEADER:
-			b = __archive_read_filter_ahead(f->upstream, 1, &avail_in);
-			if (b == NULL) {
-				if (avail_in < 0)
-					return (ARCHIVE_FATAL);
-				if (avail_in == 0) {
-					pbzx->state = ST_DONE;
-					return (0);
-				}
-				archive_set_error(&f->archive->archive,
-				    ARCHIVE_ERRNO_FILE_FORMAT,
-				    "Truncated pbzx stream");
-				return (ARCHIVE_FATAL);
-			}
-			if (pbzx_read_u64_be(f, &pbzx->uncompressed_size) != ARCHIVE_OK)
-				return (ARCHIVE_FATAL);
-			if (pbzx_read_u64_be(f, &pbzx->compressed_size) != ARCHIVE_OK)
-				return (ARCHIVE_FATAL);
-			if (pbzx->block_size != 0 &&
-			    pbzx->uncompressed_size > pbzx->block_size) {
-				archive_set_error(&f->archive->archive,
-				    ARCHIVE_ERRNO_FILE_FORMAT,
-				    "pbzx uncompressed size too large");
-				return (ARCHIVE_FATAL);
-			}
-			pbzx->remaining = pbzx->compressed_size;
-			pbzx->state = ST_BLOCK_DATA;
-			break;
-		case ST_BLOCK_DATA:
-			if (pbzx->remaining == 0) {
-				pbzx->state = ST_BLOCK_HEADER;
-				break;
-			}
-			b = __archive_read_filter_ahead(f->upstream, 1,
-			    &avail_in);
-			if (b == NULL) {
-				if (avail_in < 0)
-					return (ARCHIVE_FATAL);
-				archive_set_error(&f->archive->archive,
-				    ARCHIVE_ERRNO_FILE_FORMAT,
-				    "Truncated pbzx stream");
-				return (ARCHIVE_FATAL);
-			}
-			n = (size_t)avail_in;
-			if (n > pbzx->remaining)
-				n = (size_t)pbzx->remaining;
-			*buff = b;
-			__archive_read_filter_consume(f->upstream, n);
-			pbzx->remaining -= n;
-			return ((ssize_t)n);
-		case ST_DONE:
-			return (0);
-		}
+	if (!pbzx->started) {
+		if (pbzx_read_bytes(f, header, PBZX_MAGIC_LEN + 8) != ARCHIVE_OK)
+			return (ARCHIVE_FATAL);
+		pbzx->block_size = archive_be64dec(header + PBZX_MAGIC_LEN);
+		if (memcmp(header, PBZX_MAGIC, PBZX_MAGIC_LEN) != 0 ||
+		    pbzx->block_size == 0 || pbzx->block_size > PBZX_MAX_BLOCK)
+			return (pbzx_error(f, "Invalid pbzx header"));
+		pbzx->started = 1;
 	}
+
+	if (__archive_read_filter_ahead(f->upstream, 1, &avail) == NULL) {
+		if (avail < 0)
+			return (ARCHIVE_FATAL);
+		if (!pbzx->have_chunk)
+			return (pbzx_error(f, "Missing pbzx chunk"));
+		return (0);
+	}
+	if (pbzx->legacy_final)
+		return (pbzx_error(f, "Data after final legacy pbzx chunk"));
+	if (pbzx_read_bytes(f, header, sizeof(header)) != ARCHIVE_OK)
+		return (ARCHIVE_FATAL);
+	declared = archive_be64dec(header);
+	stored = archive_be64dec(header + 8);
+	if (declared > pbzx->block_size || stored == 0 ||
+	    stored > pbzx->block_size + PBZX_STORED_OVERHEAD)
+		return (pbzx_error(f, "Invalid pbzx chunk size"));
+
+	/*
+	 * Legacy XIP streams use bit 24 as a continuation flag and
+	 * zero for the final chunk. Full intermediate chunks have
+	 * the same representation as modern 16 MiB blocks.
+	 */
+	if (declared == 0) {
+		if (pbzx->block_size != PBZX_MAX_BLOCK)
+			return (pbzx_error(f, "Invalid legacy pbzx flags"));
+		pbzx->legacy_final = 1;
+	}
+
+	/* Read and validate each chunk before returning its data. */
+	if (pbzx->stored == NULL)
+		pbzx->stored = malloc((size_t)pbzx->block_size +
+		    PBZX_STORED_OVERHEAD);
+	if (pbzx->stored == NULL) {
+		archive_set_error(&f->archive->archive, ENOMEM,
+		    "Can't allocate pbzx input buffer");
+		return (ARCHIVE_FATAL);
+	}
+	if (pbzx_read_bytes(f, pbzx->stored, (size_t)stored) != ARCHIVE_OK)
+		return (ARCHIVE_FATAL);
+
+	/*
+	 * Modern chunks are stored verbatim when their sizes match.
+	 * The legacy final chunk has no uncompressed length, so use
+	 * the XZ signature in that case.
+	 */
+	compressed = declared == 0 ?
+	    (stored >= sizeof(xz_magic) &&
+	    memcmp(pbzx->stored, xz_magic, sizeof(xz_magic)) == 0) :
+	    stored != declared;
+	if (!compressed) {
+		if (stored > pbzx->block_size)
+			return (pbzx_error(f, "Oversized raw pbzx chunk"));
+		*buff = pbzx->stored;
+		pbzx->have_chunk = 1;
+		return ((ssize_t)stored);
+	}
+
+	if (stored < sizeof(xz_magic) ||
+	    memcmp(pbzx->stored, xz_magic, sizeof(xz_magic)) != 0)
+		return (pbzx_error(f, "Invalid pbzx XZ chunk"));
+#if HAVE_LZMA_H && HAVE_LIBLZMA
+	{
+		uint64_t limit = PBZX_DECODER_LIMIT;
+		size_t in_pos = 0, out_pos = 0;
+		size_t out_size = declared == 0 ?
+		    (size_t)pbzx->block_size : (size_t)declared;
+		lzma_ret ret;
+
+		if (pbzx->decoded == NULL)
+			pbzx->decoded = malloc((size_t)pbzx->block_size);
+		if (pbzx->decoded == NULL) {
+			archive_set_error(&f->archive->archive, ENOMEM,
+			    "Can't allocate pbzx output buffer");
+			return (ARCHIVE_FATAL);
+		}
+		ret = lzma_stream_buffer_decode(&limit, 0, NULL,
+		    pbzx->stored, &in_pos, (size_t)stored, pbzx->decoded,
+		    &out_pos, out_size);
+		if (ret != LZMA_OK || in_pos != stored || out_pos == 0 ||
+		    (declared != 0 && out_pos != declared))
+			return (pbzx_error(f, "Invalid pbzx XZ size or stream"));
+		*buff = pbzx->decoded;
+		pbzx->have_chunk = 1;
+		return ((ssize_t)out_pos);
+	}
+#else
+	return (pbzx_error(f, "Compressed PBZX chunks require liblzma"));
+#endif
 }
 
 static int
 pbzx_filter_close(struct archive_read_filter *f)
 {
 	struct pbzx *pbzx = f->data;
+
+	free(pbzx->stored);
+	free(pbzx->decoded);
 	free(pbzx);
 	return (ARCHIVE_OK);
 }

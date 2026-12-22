@@ -118,6 +118,14 @@ decompression through built-in libraries.
 Note that
 .Dq none
 is always enabled by default.
+.Pp
+The PBZX filter decodes both stored and XZ-compressed chunks of Apple
+installer payloads.
+Compressed chunks require liblzma at build time.
+Without liblzma, the PBZX filter can decode stored chunks only and
+returns
+.Dv ARCHIVE_WARN
+when enabled.
 .It Fn archive_read_support_filter_all
 Enables all available decompression filters.
 .It Fn archive_read_support_filter_by_code
